@@ -74,11 +74,13 @@ pub struct ImapTransport {
     mailbox: String,
     /// Who it logs in as, and the password it presents where its Location
     /// names no secret; where it names one, the secret's password replaces
-    /// it at each login ([`transport::secured::logged_in`]).
+    /// it at each login, and a Party's identity its user too
+    /// ([`transport::presenting::logged_in`]).
     login: Login,
-    /// The secret its Location names, whose password the login presents,
-    /// read at each login (ADR-0019, amendment 2026-10-29).
-    secret: Option<transport::Secured>,
+    /// The identity its Location presents — its own secret or a Party's
+    /// `password` identity — whose password the login presents, read at
+    /// each login (ADR-0019, amendments 2026-10-29 and 2026-12-03).
+    presenting: Option<transport::Presenting>,
     delete_after_fetch: bool,
     timeout: Option<Duration>,
     /// The sessions a send appends on and a receive collects on, logged in
@@ -94,14 +96,14 @@ pub struct ImapTransport {
 impl ImapTransport {
     /// Collect from, and append to, `mailbox` at `server` as `login`, its
     /// password the Location's secret once one is named
-    /// ([`Configured::secured_by`]).
+    /// ([`Configured::presenting`]).
     #[must_use]
     pub fn new(server: impl Into<String>, mailbox: &str, login: Login) -> Self {
         Self {
             server: server.into(),
             mailbox: mailbox.to_string(),
             login,
-            secret: None,
+            presenting: None,
             delete_after_fetch: DELETE_AFTER_FETCH,
             timeout: None,
             sessions: Pool::new(),
@@ -129,7 +131,12 @@ impl ImapTransport {
     /// holds read now where it names one: each new session reads it, a
     /// kept one never again.
     fn connect_to(&self, server: &str) -> Result<Client> {
-        let login = transport::secured::logged_in(&self.login, self.secret.as_ref(), "imap")?;
+        let login = transport::presenting::logged_in(
+            &self.login,
+            self.presenting.as_ref(),
+            &transport::Channel::clear(),
+            "imap",
+        )?;
         Client::connect(server, &login, self.timeout)
     }
 
@@ -249,9 +256,13 @@ impl Configured for ImapTransport {
         Ok(transport)
     }
 
-    /// The password the Location's secret holds, read at each login.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(secret);
+    /// LOGIN presents a user and its password.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
+
+    /// The password the identity presents, read at each login, for the
+    /// user a Party's identity names, else the Location's `user`.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }
@@ -295,7 +306,7 @@ impl Loopback for ImapTransport {
     /// A near end of its own at `address`, logging in as this one does.
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
         let near = Self {
-            secret: self.secret.clone(),
+            presenting: self.presenting.clone(),
             ..Self::new(address, &self.mailbox, self.login.clone())
         };
         near.timing_out_after(LOOPBACK_TIMEOUT)
@@ -327,7 +338,7 @@ mod tests {
         assert_eq!(built.mailbox, "INBOX");
         assert_eq!(built.login.user, "orders");
         assert!(
-            built.login.password.is_empty() && built.secret.is_none(),
+            built.login.password.is_empty() && built.presenting.is_none(),
             "the password is the Location's secret, none named here"
         );
         assert!(!built.delete_after_fetch);
@@ -648,7 +659,7 @@ mod tests {
         );
 
         let near = plain
-            .secured_by(kept.secured("partner-x.imap"))
+            .presenting(kept.presenting("partner-x.imap"))
             .expect("kept");
         // Read before any connection opens: the near end a loopback sends
         // from carries the secret too, and no far end listens at port 9.
@@ -696,6 +707,24 @@ mod tests {
             format!("X1 LOGIN \"orders\" \"{replaced}\""),
             "a secret replaced reaches the next connection"
         );
+
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Login, "party-x-mail", "partner-x.imap")],
+        );
+        assert!(
+            !format!("{party:?}").contains(&replaced),
+            "never its secret"
+        );
+        let by_party = ImapTransport::new(address, "INBOX", Login::new("orders", ""))
+            .timing_out_after(Duration::from_secs(2))
+            .presenting(party)
+            .expect("kept");
+        assert_eq!(
+            presented(&listener, || by_party.connect().err()),
+            format!("X1 LOGIN \"party-x-mail\" \"{replaced}\""),
+            "a Party's identity logs in as the user it names"
+        );
     }
 
     #[test]
@@ -711,7 +740,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let near = ImapTransport::new(address, "INBOX", Login::new("orders", ""))
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.imap"))
+            .presenting(kept.presenting("partner-x.imap"))
             .expect("kept");
         let sending = near.clone();
         let (go, going) = std::sync::mpsc::channel();
