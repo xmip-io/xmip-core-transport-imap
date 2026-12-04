@@ -3,7 +3,7 @@ name = "xmip-core-transport-imap"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-imap"
+repository = "https://github.com/xmip-io/xmip-core-transport-imap"
 description = "IMAP transport: one message is one Stream, its number in the mailbox beside it; a Location fetches and expunges, or appends, or accepts clients directly. RFC 3501. A xmip-core-transport technology."
 publish.workspace = true
 
