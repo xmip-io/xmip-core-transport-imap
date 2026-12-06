@@ -13,8 +13,9 @@
 //! message is left in the mailbox, and this Location does not collect it
 //! again while it lies there unchanged; a Send Location appends a
 //! message to a mailbox, which is how Xmip files what a Message concluded
-//! where people read it. Either may instead accept clients directly through
-//! [`Session`], one client's worth of server over one mailbox.
+//! where people read it. [`Session`] is one client's worth of server over
+//! one mailbox, the far end a test stands up (ADR-0051); no Location
+//! accepts clients through it.
 //!
 //! IMAP has artifacts and no locking, so [`Transport::claims`] answers
 //! [`NoNativeClaim`], ADR-0024 clause 5: two collectors on one mailbox both
