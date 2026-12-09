@@ -207,8 +207,10 @@ impl Client {
         }
     }
 
+    /// A tag need only differ from the commands still outstanding, one
+    /// here, so the count wraps.
     fn tag(&mut self) -> String {
-        self.next_tag += 1;
+        self.next_tag = self.next_tag.wrapping_add(1);
         format!("X{}", self.next_tag)
     }
 

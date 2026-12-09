@@ -132,14 +132,17 @@ pub fn astring(text: &str) -> Option<(String, &str)> {
         let end = text
             .find(|c: char| "(){ %*\"\\".contains(c) || c.is_ascii_control())
             .unwrap_or(text.len());
-        return (end > 0).then(|| (text[..end].to_string(), &text[end..]));
+        return text
+            .split_at_checked(end)
+            .filter(|(atom, _)| !atom.is_empty())
+            .map(|(atom, rest)| (atom.to_string(), rest));
     };
     let mut read = String::new();
-    let mut chars = quoted.char_indices();
-    while let Some((at, c)) = chars.next() {
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
         match c {
-            '"' => return Some((read, &quoted[at + 1..])),
-            '\\' => read.push(chars.next()?.1),
+            '"' => return Some((read, chars.as_str())),
+            '\\' => read.push(chars.next()?),
             c => read.push(c),
         }
     }
@@ -176,6 +179,7 @@ impl<'a> Argument<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn responses_read_with_their_literals() {
@@ -188,10 +192,10 @@ mod tests {
         let done = read(&mut reader).expect("done");
         assert_eq!(done.tag, "A1");
         assert_eq!(done.status(), "OK");
-        assert!(read(&mut reader).is_err(), "closed");
+        assert_matches!(read(&mut reader), Err(_), "closed");
         let plus = read(&mut &b"+ go ahead\r\n"[..]).expect("continuation");
         assert!(plus.is_continuation());
-        assert!(read(&mut &b"* 1 FETCH {99}\r\nshort"[..]).is_err());
+        assert_matches!(read(&mut &b"* 1 FETCH {99}\r\nshort"[..]), Err(_));
         let claimed = read(&mut &b"* 1 FETCH {18446744073709551615}\r\n"[..]);
         assert!(claimed.expect_err("claimed").message.contains("over the"));
     }

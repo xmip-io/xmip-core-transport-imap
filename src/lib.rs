@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: IMAP commands, responses and literals.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive as mail collected over IMAP, or leave as mail
 //! appended to a mailbox. One message is one Stream, its sequence number
@@ -316,8 +318,13 @@ impl Loopback for ImapTransport {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::payload::edge_payloads;
     use xcore::settings::Applies;
 
@@ -407,9 +414,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let transport = ImapTransport::loopback();
-        assert!(transport.ceiling().is_none());
+        assert_matches!(transport.ceiling(), None);
         for (name, bytes) in edge_payloads() {
-            assert!(transport.refuses(&bytes).is_none(), "{name}");
+            assert_matches!(transport.refuses(&bytes), None, "{name}");
             let arrived = transport
                 .round(&bytes)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -565,7 +572,7 @@ mod tests {
             .expect("a new session")
             .serve()
             .expect("serving");
-        assert_eq!(served.appended, [] as [Taken; 0]);
+        assert_matches!(served.appended.as_slice(), []);
         let (arrived, opened) = receiver.join().expect("thread").expect("collected");
         assert!(arrived.is_empty());
         assert_eq!(opened, 2);
@@ -660,7 +667,7 @@ mod tests {
         );
 
         let near = plain
-            .presenting(kept.presenting("partner-x.imap"))
+            .presenting(kept.presenting("location.imap"))
             .expect("kept");
         // Read before any connection opens: the near end a loopback sends
         // from carries the secret too, and no far end listens at port 9.
@@ -673,14 +680,14 @@ mod tests {
         for refused in unset {
             let refused = refused.expect("not set");
             assert!(
-                refused.message.contains("'partner-x.imap' is not set"),
+                refused.message.contains("'location.imap' is not set"),
                 "{refused}"
             );
             assert!(refused.retryable, "asked again at the next connection");
         }
 
         kept.set(
-            "partner-x.imap",
+            "location.imap",
             xcore::SecretKind::Key,
             "-----BEGIN OPENSSH PRIVATE KEY-----",
         );
@@ -693,7 +700,7 @@ mod tests {
         );
 
         let drawn = Kept::drawn();
-        kept.set("partner-x.imap", xcore::SecretKind::Password, &drawn);
+        kept.set("location.imap", xcore::SecretKind::Password, &drawn);
         let expected = format!("X1 LOGIN \"orders\" \"{drawn}\"");
         assert_eq!(presented(&listener, || near.receive().err()), expected);
         assert_eq!(
@@ -702,7 +709,7 @@ mod tests {
         );
 
         let replaced = format!("{}-next", Kept::drawn());
-        kept.set("partner-x.imap", xcore::SecretKind::Password, &replaced);
+        kept.set("location.imap", xcore::SecretKind::Password, &replaced);
         assert_eq!(
             presented(&listener, || near.send("INBOX", b"UNA").err()),
             format!("X1 LOGIN \"orders\" \"{replaced}\""),
@@ -711,7 +718,7 @@ mod tests {
 
         let party = kept.party(
             "party-x",
-            &[(transport::Frame::Login, "party-x-mail", "partner-x.imap")],
+            &[(transport::Frame::Login, "party-x-mail", "location.imap")],
         );
         assert!(
             !format!("{party:?}").contains(&replaced),
@@ -732,16 +739,12 @@ mod tests {
     fn a_kept_session_reads_the_secret_no_more_and_a_new_one_reads_it_again() {
         use transport::secured::Kept;
         let kept = std::sync::Arc::new(Kept::default());
-        kept.set(
-            "partner-x.imap",
-            xcore::SecretKind::Password,
-            &Kept::drawn(),
-        );
+        kept.set("location.imap", xcore::SecretKind::Password, &Kept::drawn());
         let far_end = node();
         let (listener, address) = far_end.bind().expect("binding");
         let near = ImapTransport::new(address, "INBOX", Login::new("orders", ""))
             .timing_out_after(Duration::from_secs(2))
-            .presenting(kept.presenting("partner-x.imap"))
+            .presenting(kept.presenting("location.imap"))
             .expect("kept");
         let sending = near.clone();
         let (go, going) = std::sync::mpsc::channel();
@@ -749,7 +752,7 @@ mod tests {
             sending.send("INBOX", b"first")?;
             // No password now: read again, it would refuse the next append.
             kept.set(
-                "partner-x.imap",
+                "location.imap",
                 xcore::SecretKind::Key,
                 "-----BEGIN OPENSSH PRIVATE KEY-----",
             );

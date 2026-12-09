@@ -33,6 +33,10 @@ fn login() -> Login {
 }
 
 /// The far end and the near end that logs in to it.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's setting up: a bind that fails is the test's failure"
+)]
 fn ends() -> (ImapTransport, std::net::TcpListener, ImapTransport) {
     let far_end = ImapTransport::new("127.0.0.1:0", "INBOX", login())
         .timing_out_after(Duration::from_secs(5));

@@ -75,7 +75,10 @@ impl Connection {
         let acknowledgements = together(
             uids.len(),
             move |at, verdict| match verdict {
-                Verdict::Accepted if delete => deleting.with(|client| client.delete(listed[at])),
+                // `together` numbers the verdicts as `uids` is numbered.
+                Verdict::Accepted if delete => listed
+                    .get(at)
+                    .map_or(Ok(()), |&uid| deleting.with(|client| client.delete(uid))),
                 Verdict::Accepted | Verdict::Refused(_) | Verdict::Failed => Ok(()),
             },
             // An `EXPUNGE` that fails leaves the messages flagged deleted:
