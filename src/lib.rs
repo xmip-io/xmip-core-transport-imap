@@ -327,11 +327,11 @@ mod tests {
 
     #[test]
     fn imap_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(ImapTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Given, given};
+        ImapTransport::SETTINGS.assert_sound();
         let given = [
-            ("mailbox".to_string(), Given::Text("INBOX".to_string())),
-            ("user".to_string(), Given::Text("orders".to_string())),
+            given("mailbox", "INBOX"),
+            given("user", "orders"),
             ("delete_after_fetch".to_string(), Given::Boolean(false)),
         ];
         let built =
@@ -356,16 +356,15 @@ mod tests {
 
     #[test]
     fn a_send_location_appends_to_its_mailbox_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = node();
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("imap://{address}");
         let near = std::thread::spawn(move || {
-            let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
             let given = [
-                text("mailbox", "Outbox"),
-                text("user", "orders"),
-                text("timeout", "2s"),
+                given("mailbox", "Outbox"),
+                given("user", "orders"),
+                given("timeout", "2s"),
             ];
             let near = ImapTransport::open(&location, Applies::Send, &given)?;
             near.send(ImapTransport::own_target(&location), b"own")?;
