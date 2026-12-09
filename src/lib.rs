@@ -69,7 +69,7 @@ use transport::{
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ImapTransport {
     server: String,
     mailbox: String,
@@ -684,7 +684,7 @@ mod tests {
             xcore::SecretKind::Key,
             "-----BEGIN OPENSSH PRIVATE KEY-----",
         );
-        let wrong = near.connect().err().expect("a key");
+        let wrong = near.connect().expect_err("a key");
         assert!(
             wrong
                 .message

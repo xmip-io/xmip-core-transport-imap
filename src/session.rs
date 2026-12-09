@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use net::ceiling;
 use net::{MAX_BODY, read};
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
@@ -30,6 +30,8 @@ pub struct Served {
     pub appended: Vec<Taken>,
 }
 
+/// One client's session with the mailbox.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -47,7 +49,8 @@ impl Session {
     /// Accept one client on `listener`, greet it, and serve `mailbox`.
     ///
     /// # Errors
-    /// Where the connection could not be accepted.
+    /// Where the connection could not be accepted, or `mailbox` holds more
+    /// messages than a UID numbers.
     pub fn accept(
         listener: &TcpListener,
         mailbox: Vec<Vec<u8>>,
@@ -56,7 +59,9 @@ impl Session {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
         let (reader, writer) = socket::split(stream)?;
         let deleted = vec![false; mailbox.len()];
-        let held = u32::try_from(mailbox.len()).unwrap_or(u32::MAX);
+        let held = u32::try_from(mailbox.len()).map_err(|_| {
+            TransportError::permanent("a mailbox of more messages than a UID numbers")
+        })?;
         let uids = (1..=held).collect();
         let mut session = Self {
             next_uid: held.saturating_add(1),
@@ -141,12 +146,8 @@ impl Session {
                     self.ok(&tag, "selected")?;
                 }
                 "SEARCH" => {
-                    let numbers: Vec<String> = (1..=self.mailbox.len())
-                        .filter(|n| !self.deleted[n - 1])
-                        .map(|n| if by_uid { self.uids[n - 1] as usize } else { n })
-                        .map(|n| n.to_string())
-                        .collect();
-                    self.write(format!("* SEARCH {}\r\n", numbers.join(" ")).as_bytes())?;
+                    let found = self.search(by_uid);
+                    self.write(format!("* SEARCH {found}\r\n").as_bytes())?;
                     self.ok(&tag, "search done")?;
                 }
                 "FETCH" => match self.number(&argument, by_uid) {
@@ -232,6 +233,22 @@ impl Session {
         let origin = format!("imap://{}/{named}/{}", self.peer, self.mailbox.len());
         self.appended.push(Taken::new(origin, message));
         self.ok(tag, "appended")
+    }
+
+    /// Every message not flagged deleted, by UID where `by_uid`, as a
+    /// search answers: every search here is `UNDELETED`.
+    fn search(&self, by_uid: bool) -> String {
+        let numbers: Vec<String> = (1..=self.mailbox.len())
+            .filter(|n| !self.deleted[n - 1])
+            .map(|n| {
+                if by_uid {
+                    self.uids[n - 1].to_string()
+                } else {
+                    n.to_string()
+                }
+            })
+            .collect();
+        numbers.join(" ")
     }
 
     fn finish(self) -> Served {

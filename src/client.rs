@@ -14,6 +14,7 @@ use crate::wire::{Argument, Response, read, until_tagged};
 
 /// One authenticated session, kept between appends and collections while
 /// the server keeps it open, with the mailbox it has selected.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,

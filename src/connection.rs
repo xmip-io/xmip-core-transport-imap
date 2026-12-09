@@ -33,7 +33,7 @@ pub type RefusedMail = Refused<u32, Option<u32>>;
 
 /// A logged-in session, kept by the pool and shared with the messages of
 /// the receive that searched on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Client>>);
 
 impl Connection {
