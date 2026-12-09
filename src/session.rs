@@ -9,6 +9,7 @@
 //! and no folder tree, no IDLE, no search grammar: every search answers the
 //! messages not flagged deleted.
 
+use std::fmt::NumBuffer;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
@@ -167,7 +168,7 @@ impl Session {
                 }
                 "SEARCH" => {
                     let found = self.search(by_uid);
-                    self.write(format!("* SEARCH {found}\r\n").as_bytes())?;
+                    self.write(found.as_bytes())?;
                     self.ok(&tag, "search done")?;
                 }
                 "FETCH" => self.fetch(&tag, &argument, by_uid)?,
@@ -252,21 +253,24 @@ impl Session {
         self.ok(tag, "appended")
     }
 
-    /// Every message not flagged deleted, by UID where `by_uid`, as a
-    /// search answers: every search here is `UNDELETED`.
+    /// The untagged `SEARCH` response, written once: every message not
+    /// flagged deleted, by UID where `by_uid`, as a search answers; every
+    /// search here is `UNDELETED`.
     fn search(&self, by_uid: bool) -> String {
-        let numbers: Vec<String> = (1usize..)
-            .zip(&self.held)
-            .filter(|(_, held)| !held.deleted)
-            .map(|(n, held)| {
-                if by_uid {
-                    held.uid.to_string()
-                } else {
-                    n.to_string()
-                }
-            })
-            .collect();
-        numbers.join(" ")
+        let mut line = String::from("* SEARCH ");
+        let found = (1usize..).zip(&self.held).filter(|(_, held)| !held.deleted);
+        for (at, (n, held)) in found.enumerate() {
+            if at > 0 {
+                line.push(' ');
+            }
+            if by_uid {
+                line.push_str(held.uid.format_into(&mut NumBuffer::new()));
+            } else {
+                line.push_str(n.format_into(&mut NumBuffer::new()));
+            }
+        }
+        line.push_str("\r\n");
+        line
     }
 
     fn finish(self) -> Served {
