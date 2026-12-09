@@ -16,6 +16,7 @@
 use std::time::Duration;
 
 use transport::Configured;
+use transport::loopback::ends;
 use transport::{Login, Transport};
 use xcore::latency::Rounds;
 use xmip_core_transport_imap::ImapTransport;
@@ -32,24 +33,16 @@ fn login() -> Login {
     Login::new("orders", "se\"cret")
 }
 
-/// The far end and the near end that logs in to it.
-#[expect(
-    clippy::expect_used,
-    reason = "a test's setting up: a bind that fails is the test's failure"
-)]
-fn ends() -> (ImapTransport, std::net::TcpListener, ImapTransport) {
-    let far_end = ImapTransport::new("127.0.0.1:0", "INBOX", login())
-        .timing_out_after(Duration::from_secs(5));
-    let (listener, address) = far_end.bind().expect("binding");
-    let near =
-        ImapTransport::new(address, "INBOX", login()).timing_out_after(Duration::from_secs(5));
-    (far_end, listener, near)
+/// An end at `server` that logs in: the far end and the near end alike
+/// ([`ends`]).
+fn end(server: &str) -> ImapTransport {
+    ImapTransport::new(server, "INBOX", login()).timing_out_after(Duration::from_secs(5))
 }
 
 #[test]
 fn a_thousand_appends_take_a_millisecond_each_at_most() {
     const SENDS: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, ImapTransport::bind).expect("binding");
     let sender = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(SEND_WAKES);
         for n in 0..SENDS {
@@ -71,7 +64,7 @@ fn a_thousand_appends_take_a_millisecond_each_at_most() {
 #[test]
 fn a_thousand_receives_take_a_millisecond_a_search_at_most() {
     const RECEIVES: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, ImapTransport::bind).expect("binding");
     let receiver = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(RECEIVE_WAKES);
         for _ in 0..RECEIVES {
