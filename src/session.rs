@@ -9,13 +9,15 @@
 //! and no folder tree, no IDLE, no search grammar: every search answers the
 //! messages not flagged deleted.
 
+use std::fmt::NumBuffer;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::Deref;
 use std::time::Duration;
 
 use net::ceiling;
 use net::{MAX_BODY, read};
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
@@ -30,14 +32,24 @@ pub struct Served {
     pub appended: Vec<Taken>,
 }
 
+/// One message the mailbox holds.
+#[derive(Debug)]
+struct Held {
+    body: Vec<u8>,
+    /// Its UID, which an expunge does not renumber.
+    uid: u32,
+    /// Flagged `\Deleted`: gone at the next `EXPUNGE`.
+    deleted: bool,
+}
+
+/// One client's session with the mailbox.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     peer: String,
-    mailbox: Vec<Vec<u8>>,
-    deleted: Vec<bool>,
-    /// Each message's UID, which an expunge does not renumber.
-    uids: Vec<u32>,
+    /// The mailbox, in sequence order.
+    held: Vec<Held>,
     /// The UID the next append gets: never one given before.
     next_uid: u32,
     appended: Vec<Taken>,
@@ -47,7 +59,8 @@ impl Session {
     /// Accept one client on `listener`, greet it, and serve `mailbox`.
     ///
     /// # Errors
-    /// Where the connection could not be accepted.
+    /// Where the connection could not be accepted, or `mailbox` holds more
+    /// messages than a UID numbers.
     pub fn accept(
         listener: &TcpListener,
         mailbox: Vec<Vec<u8>>,
@@ -55,17 +68,25 @@ impl Session {
     ) -> Result<Self> {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
         let (reader, writer) = socket::split(stream)?;
-        let deleted = vec![false; mailbox.len()];
-        let held = u32::try_from(mailbox.len()).unwrap_or(u32::MAX);
-        let uids = (1..=held).collect();
+        let count: u32 = fitting(
+            mailbox.len(),
+            "a mailbox of more messages than a UID numbers",
+        )?;
+        let held = mailbox
+            .into_iter()
+            .zip(1..=count)
+            .map(|(body, uid)| Held {
+                body,
+                uid,
+                deleted: false,
+            })
+            .collect();
         let mut session = Self {
-            next_uid: held.saturating_add(1),
             reader,
             writer,
             peer: peer.to_string(),
-            mailbox,
-            deleted,
-            uids,
+            held,
+            next_uid: count.saturating_add(1),
             appended: Vec::new(),
         };
         session.write(b"* OK xmip ready\r\n")?;
@@ -103,14 +124,15 @@ impl Session {
             // A command argument sent as a literal — a password with a quote
             // in it — is asked for with `+` and read in. APPEND aside: its
             // literal is the message, read where APPEND is served.
-            while !line.to_ascii_uppercase().contains(" APPEND ")
-                && let Some(length) = wire::literal_length(&line)?
-            {
-                ceiling::within(line.len() + length, MAX_BODY, "Xmip reads in one command")?;
+            let appending = line.to_ascii_uppercase().contains(" APPEND ");
+            while !appending && let Some(length) = wire::literal_length(&line)? {
+                let command = line.len().saturating_add(length);
+                ceiling::within(command, MAX_BODY, "Xmip reads in one command")?;
                 self.write(b"+ go ahead\r\n")?;
                 let bytes = wire::read_literal(&mut self.reader, length)?;
-                let argument = String::from_utf8(bytes)
-                    .map_err(|_| protocol_error("a literal argument that is not UTF-8"))?;
+                let argument = String::from_utf8(bytes).map_err(|e| {
+                    protocol_error(format!("a literal argument that is not UTF-8: {e}"))
+                })?;
                 let rest = wire::line(&mut self.reader)?;
                 let open = line.rfind('{').unwrap_or(line.len());
                 line.truncate(open);
@@ -134,56 +156,30 @@ impl Session {
                 }
                 "LOGIN" | "NOOP" => self.ok(&tag, &verb.to_ascii_lowercase())?,
                 "SELECT" | "EXAMINE" => {
-                    let count = self.deleted.iter().filter(|d| !**d).count();
+                    let count = self.held.iter().filter(|held| !held.deleted).count();
                     self.write(format!("* {count} EXISTS\r\n").as_bytes())?;
                     // One mailbox whose UIDs are never reused.
                     self.write(b"* OK [UIDVALIDITY 1] UIDs valid\r\n")?;
                     self.ok(&tag, "selected")?;
                 }
                 "SEARCH" => {
-                    let numbers: Vec<String> = (1..=self.mailbox.len())
-                        .filter(|n| !self.deleted[n - 1])
-                        .map(|n| if by_uid { self.uids[n - 1] as usize } else { n })
-                        .map(|n| n.to_string())
-                        .collect();
-                    self.write(format!("* SEARCH {}\r\n", numbers.join(" ")).as_bytes())?;
+                    let found = self.search(by_uid);
+                    self.write(found.as_bytes())?;
                     self.ok(&tag, "search done")?;
                 }
-                "FETCH" => match self.number(&argument, by_uid) {
-                    Some(n) => {
-                        let body = self.mailbox[n - 1].clone();
-                        let uid = self.uids[n - 1];
-                        self.write(
-                            format!("* {n} FETCH (UID {uid} BODY[] {{{}}}\r\n", body.len())
-                                .as_bytes(),
-                        )?;
-                        self.write(&body)?;
-                        self.write(b")\r\n")?;
-                        self.ok(&tag, "fetched")?;
-                    }
-                    None => self.no(&tag, "no such message")?,
-                },
-                "STORE" => match self.number(&argument, by_uid) {
-                    Some(n) => {
-                        if argument.contains("\\Deleted") {
-                            self.deleted[n - 1] = true;
+                "FETCH" => self.fetch(&tag, &argument, by_uid)?,
+                "STORE" => {
+                    let deleting = argument.contains("\\Deleted");
+                    match named(&mut self.held, &argument, by_uid) {
+                        Some((_, held)) => {
+                            held.deleted |= deleting;
+                            self.ok(&tag, "stored")?;
                         }
-                        self.ok(&tag, "stored")?;
+                        None => self.no(&tag, "no such message")?,
                     }
-                    None => self.no(&tag, "no such message")?,
-                },
+                }
                 "EXPUNGE" => {
-                    let deleted = std::mem::take(&mut self.deleted);
-                    let (kept, uids): (Vec<Vec<u8>>, Vec<u32>) = std::mem::take(&mut self.mailbox)
-                        .into_iter()
-                        .zip(std::mem::take(&mut self.uids))
-                        .zip(deleted)
-                        .filter(|(_, gone)| !gone)
-                        .map(|(kept, _)| kept)
-                        .unzip();
-                    self.deleted = vec![false; kept.len()];
-                    self.mailbox = kept;
-                    self.uids = uids;
+                    self.held.retain(|held| !held.deleted);
                     self.ok(&tag, "expunged")?;
                 }
                 "APPEND" => {
@@ -202,6 +198,23 @@ impl Session {
         }
     }
 
+    /// The message `argument` names, whole, its literal written from where
+    /// the mailbox holds it.
+    fn fetch(&mut self, tag: &str, argument: &str, by_uid: bool) -> Result<()> {
+        let Some((n, held)) = named(&self.held, argument, by_uid) else {
+            return self.no(tag, "no such message");
+        };
+        let opened = format!(
+            "* {n} FETCH (UID {} BODY[] {{{}}}\r\n",
+            held.uid,
+            held.body.len()
+        );
+        write(&mut self.writer, opened.as_bytes())?;
+        write(&mut self.writer, &held.body)?;
+        write(&mut self.writer, b")\r\n")?;
+        self.ok(tag, "fetched")
+    }
+
     /// The mailbox an APPEND names first (RFC 3501 6.3.11) — a quoted
     /// string or an atom on the line, or a literal asked for and read in —
     /// then the message, the literal its line ends with; flags and a date
@@ -216,7 +229,7 @@ impl Session {
             };
             self.write(b"+ go ahead\r\n")?;
             let named = String::from_utf8(wire::read_literal(&mut self.reader, length)?)
-                .map_err(|_| protocol_error("a mailbox that is not UTF-8"))?;
+                .map_err(|e| protocol_error(format!("a mailbox that is not UTF-8: {e}")))?;
             (named, wire::line(&mut self.reader)?)
         };
         let Some(length) = wire::literal_length(&rest)? else {
@@ -225,31 +238,42 @@ impl Session {
         self.write(b"+ go ahead\r\n")?;
         let message = wire::read_literal(&mut self.reader, length)?;
         wire::line(&mut self.reader)?;
-        self.mailbox.push(message.clone());
-        self.deleted.push(false);
-        self.uids.push(self.next_uid);
+        self.held.push(Held {
+            body: message.clone(),
+            uid: self.next_uid,
+            deleted: false,
+        });
         self.next_uid = self.next_uid.saturating_add(1);
-        let origin = format!("imap://{}/{named}/{}", self.peer, self.mailbox.len());
+        let origin = format!("imap://{}/{named}/{}", self.peer, self.held.len());
         self.appended.push(Taken::new(origin, message));
         self.ok(tag, "appended")
     }
 
-    fn finish(self) -> Served {
-        Served {
-            mailbox: self.mailbox,
-            appended: self.appended,
+    /// The untagged `SEARCH` response, written once: every message not
+    /// flagged deleted, by UID where `by_uid`, as a search answers; every
+    /// search here is `UNDELETED`.
+    fn search(&self, by_uid: bool) -> String {
+        let mut line = String::from("* SEARCH ");
+        let found = (1usize..).zip(&self.held).filter(|(_, held)| !held.deleted);
+        for (at, (n, held)) in found.enumerate() {
+            if at > 0 {
+                line.push(' ');
+            }
+            if by_uid {
+                line.push_str(held.uid.format_into(&mut NumBuffer::new()));
+            } else {
+                line.push_str(n.format_into(&mut NumBuffer::new()));
+            }
         }
+        line.push_str("\r\n");
+        line
     }
 
-    /// The sequence number `argument` names first, by UID where `by_uid`.
-    fn number(&self, argument: &str, by_uid: bool) -> Option<usize> {
-        let named: u32 = argument.split(' ').next()?.parse().ok()?;
-        let n = if by_uid {
-            self.uids.iter().position(|uid| *uid == named)? + 1
-        } else {
-            usize::try_from(named).ok()?
-        };
-        (n >= 1 && n <= self.mailbox.len() && !self.deleted[n - 1]).then_some(n)
+    fn finish(self) -> Served {
+        Served {
+            mailbox: self.held.into_iter().map(|held| held.body).collect(),
+            appended: self.appended,
+        }
     }
 
     fn ok(&mut self, tag: &str, text: &str) -> Result<()> {
@@ -261,11 +285,35 @@ impl Session {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .map_err(|e| classify("writing a response", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a response", &e))
+        write(&mut self.writer, bytes)
     }
+}
+
+/// The message `argument` names first — by UID where `by_uid`, else by
+/// sequence number — with its sequence number, where one not flagged
+/// deleted has it: borrowed to be read or changed, as `held` is.
+fn named<H: Deref<Target = Held>>(
+    held: impl IntoIterator<Item = H>,
+    argument: &str,
+    by_uid: bool,
+) -> Option<(usize, H)> {
+    let number: u32 = argument.split(' ').next()?.parse().ok()?;
+    let mut held = held.into_iter();
+    let (n, message) = if by_uid {
+        (1..).zip(held).find(|(_, message)| message.uid == number)?
+    } else {
+        let n = usize::try_from(number).ok()?;
+        (n, held.nth(n.checked_sub(1)?)?)
+    };
+    (!message.deleted).then_some((n, message))
+}
+
+/// `bytes` written whole to the client.
+fn write(writer: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    writer
+        .write_all(bytes)
+        .map_err(|e| classify("writing a response", &e))?;
+    writer
+        .flush()
+        .map_err(|e| classify("flushing a response", &e))
 }

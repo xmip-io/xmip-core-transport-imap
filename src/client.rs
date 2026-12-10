@@ -2,6 +2,7 @@
 //! flag deleted, expunge, append, log out. A message is named by its UID,
 //! which an expunge by another session does not renumber.
 
+use std::fmt::{self, NumBuffer};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use crate::wire::{Argument, Response, read, until_tagged};
 
 /// One authenticated session, kept between appends and collections while
 /// the server keeps it open, with the mailbox it has selected.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -46,7 +48,7 @@ impl Client {
             return Err(protocol_error("the server did not greet"));
         }
         let arguments = [Argument::of(&login.user), Argument::of(&login.password)];
-        client.command("LOGIN", &arguments, "the login", |_| {})?;
+        client.command(format_args!("LOGIN"), &arguments, "the login", |_| {})?;
         Ok(client)
     }
 
@@ -59,7 +61,7 @@ impl Client {
         // A SELECT that fails leaves no mailbox selected (RFC 9051 6.3.2).
         self.selected = None;
         let arguments = [Argument::of(mailbox)];
-        self.command("SELECT", &arguments, "the select", |r| {
+        self.command(format_args!("SELECT"), &arguments, "the select", |r| {
             if let Some((count, "EXISTS")) = r.text.split_once(' ') {
                 exists = count.parse().unwrap_or(0);
             }
@@ -97,7 +99,8 @@ impl Client {
     /// Where no mailbox is selected.
     pub fn search_undeleted(&mut self) -> Result<Vec<u32>> {
         let mut uids = Vec::new();
-        self.command("UID SEARCH UNDELETED", &[], "the search", |r| {
+        let command = format_args!("UID SEARCH UNDELETED");
+        self.command(command, &[], "the search", |r| {
             if let Some(rest) = r.text.strip_prefix("SEARCH") {
                 uids.extend(
                     rest.split_whitespace()
@@ -115,8 +118,8 @@ impl Client {
     /// Where there is no such message or the body did not come.
     pub fn fetch(&mut self, uid: u32) -> Result<Vec<u8>> {
         let mut body = None;
-        let command = format!("UID FETCH {uid} BODY.PEEK[]");
-        self.command(&command, &[], "the fetch", |r| {
+        let command = format_args!("UID FETCH {uid} BODY.PEEK[]");
+        self.command(command, &[], "the fetch", |r| {
             if r.text.contains("FETCH") && r.literal.is_some() {
                 body = r.literal;
             }
@@ -129,9 +132,8 @@ impl Client {
     /// # Errors
     /// Where there is no such message.
     pub fn delete(&mut self, uid: u32) -> Result<()> {
-        let command = format!("UID STORE {uid} +FLAGS (\\Deleted)");
-        self.command(&command, &[], "the delete", |_| {})
-            .map(|_| ())
+        let command = format_args!("UID STORE {uid} +FLAGS (\\Deleted)");
+        self.command(command, &[], "the delete", |_| {}).map(|_| ())
     }
 
     /// Remove every message flagged deleted.
@@ -139,7 +141,7 @@ impl Client {
     /// # Errors
     /// Where the mailbox is read-only.
     pub fn expunge(&mut self) -> Result<()> {
-        self.command("EXPUNGE", &[], "the expunge", |_| {})
+        self.command(format_args!("EXPUNGE"), &[], "the expunge", |_| {})
             .map(|_| ())
     }
 
@@ -149,15 +151,16 @@ impl Client {
     /// Where the server refused the append or never asked for the literal.
     pub fn append(&mut self, mailbox: &str, message: &[u8]) -> Result<()> {
         let arguments = [Argument::of(mailbox), Argument::Literal(message)];
-        self.command("APPEND", &arguments, "the append", |_| {})
+        self.command(format_args!("APPEND"), &arguments, "the append", |_| {})
             .map(|_| ())
     }
 
     /// Send `command` with `arguments` after it, and read up to its tagged
-    /// completion, handing each untagged response to `each`.
+    /// completion, handing each untagged response to `each`. The command is
+    /// written into the line, not formatted on its own first.
     fn command(
         &mut self,
-        command: &str,
+        command: fmt::Arguments<'_>,
         arguments: &[Argument<'_>],
         what: &str,
         each: impl FnMut(Response),
@@ -175,7 +178,7 @@ impl Client {
                 // follow only once the server asked for them.
                 Argument::Literal(bytes) => {
                     line.push_str(" {");
-                    line.push_str(&bytes.len().to_string());
+                    line.push_str(bytes.len().format_into(&mut NumBuffer::new()));
                     line.push_str("}\r\n");
                     self.write(line.as_bytes())?;
                     line.clear();
@@ -206,8 +209,10 @@ impl Client {
         }
     }
 
+    /// A tag need only differ from the commands still outstanding, one
+    /// here, so the count wraps.
     fn tag(&mut self) -> String {
-        self.next_tag += 1;
+        self.next_tag = self.next_tag.wrapping_add(1);
         format!("X{}", self.next_tag)
     }
 

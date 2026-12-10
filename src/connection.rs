@@ -33,7 +33,7 @@ pub type RefusedMail = Refused<u32, Option<u32>>;
 
 /// A logged-in session, kept by the pool and shared with the messages of
 /// the receive that searched on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Client>>);
 
 impl Connection {
@@ -75,7 +75,10 @@ impl Connection {
         let acknowledgements = together(
             uids.len(),
             move |at, verdict| match verdict {
-                Verdict::Accepted if delete => deleting.with(|client| client.delete(listed[at])),
+                // `together` numbers the verdicts as `uids` is numbered.
+                Verdict::Accepted if delete => listed
+                    .get(at)
+                    .map_or(Ok(()), |&uid| deleting.with(|client| client.delete(uid))),
                 Verdict::Accepted | Verdict::Refused(_) | Verdict::Failed => Ok(()),
             },
             // An `EXPUNGE` that fails leaves the messages flagged deleted:
