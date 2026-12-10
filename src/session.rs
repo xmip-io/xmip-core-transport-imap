@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use net::ceiling;
 use net::{MAX_BODY, read};
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
@@ -68,14 +68,10 @@ impl Session {
     ) -> Result<Self> {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
         let (reader, writer) = socket::split(stream)?;
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the count did not fit, which the \
-                      message says"
-        )]
-        let count = u32::try_from(mailbox.len()).map_err(|_| {
-            TransportError::permanent("a mailbox of more messages than a UID numbers")
-        })?;
+        let count: u32 = fitting(
+            mailbox.len(),
+            "a mailbox of more messages than a UID numbers",
+        )?;
         let held = mailbox
             .into_iter()
             .zip(1..=count)
