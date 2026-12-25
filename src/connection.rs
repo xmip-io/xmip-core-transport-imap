@@ -69,6 +69,7 @@ impl Connection {
         refused: &RefusedMail,
     ) -> Vec<Arrived> {
         let validity = self.client().uid_validity();
+        let user = self.client().user.clone();
         let uids = refused.sift(uids, |uid| uid, |_| Some(validity));
         let (deleting, expunging) = (self.clone(), self.clone());
         let listed = uids.clone();
@@ -100,7 +101,13 @@ impl Connection {
                 let connection = self.clone();
                 let body = fetched(move || connection.with(|client| client.fetch(uid)));
                 let told = refused.remembering(uid, validity, acknowledgement);
-                Arrived::new(origin(uid), body, told).detected()
+                let location = origin(uid);
+                let arrival = Arrived::new(location.clone(), body, told).detected();
+                if let Some(epoch) = validity.filter(|&value| value != 0) {
+                    arrival.with_record(&["imap", &location, &user, &epoch.to_string()])
+                } else {
+                    arrival
+                }
             })
             .collect()
     }

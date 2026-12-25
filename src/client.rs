@@ -17,6 +17,7 @@ use crate::wire::{Argument, Response, read, until_tagged};
 /// the server keeps it open, with the mailbox it has selected.
 #[derive(Debug)]
 pub struct Client {
+    pub(crate) user: String,
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     next_tag: u32,
@@ -37,6 +38,7 @@ impl Client {
         let stream = socket::connect_tcp(server, timeout)?;
         let (reader, writer) = socket::split(stream)?;
         let mut client = Self {
+            user: login.user.clone(),
             reader,
             writer,
             next_tag: 0,

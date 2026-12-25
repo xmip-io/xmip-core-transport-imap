@@ -470,6 +470,7 @@ mod tests {
             assert!(first.iter().all(Arrived::defers));
             // The first read and failed, the second refused, the third
             // accepted.
+            let source = first[0].source_record().expect("stable source");
             let (_, mut body, acknowledgement) = first.remove(0).into_parts();
             let mut read = Vec::new();
             std::io::Read::read_to_end(&mut body, &mut read).expect("reading");
@@ -478,6 +479,7 @@ mod tests {
             first.remove(0).refused(transport::Refusal::Unacceptable)?;
             let accepted = first.remove(0).taken()?;
             let again = transport::arrived::one_arrival(near.receive()?, "collected again")?;
+            assert_eq!(again.source_record(), Some(source));
             let again = again.taken()?;
             let after = near.receive()?.len();
             Ok::<_, transport::TransportError>((read, accepted, again, after))
