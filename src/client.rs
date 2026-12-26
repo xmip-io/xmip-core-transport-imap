@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, socket};
+use transport::{Login, login_line, socket};
 
 use crate::wire::{Argument, Response, read, until_tagged};
 
@@ -168,29 +168,32 @@ impl Client {
         each: impl FnMut(Response),
     ) -> Result<Response> {
         let tag = self.tag();
-        let mut line = format!("{tag} {command}");
+        let mut line = login_line();
+        write!(line, "{tag} {command}").map_err(|e| classify("writing a command", &e))?;
         for argument in arguments {
             match argument {
                 Argument::Quoted(text) => {
-                    line.push_str(" \"");
-                    line.push_str(text);
-                    line.push('"');
+                    line.extend_from_slice(b" \"");
+                    line.extend_from_slice(text.as_bytes());
+                    line.push(b'"');
                 }
                 // The line up to the literal's `{n}` goes first; its bytes
                 // follow only once the server asked for them.
                 Argument::Literal(bytes) => {
-                    line.push_str(" {");
-                    line.push_str(bytes.len().format_into(&mut NumBuffer::new()));
-                    line.push_str("}\r\n");
-                    self.write(line.as_bytes())?;
+                    line.extend_from_slice(b" {");
+                    line.extend_from_slice(
+                        bytes.len().format_into(&mut NumBuffer::new()).as_bytes(),
+                    );
+                    line.extend_from_slice(b"}\r\n");
+                    self.write(&line)?;
                     line.clear();
                     self.asked_for_the_literal()?;
                     self.write(bytes)?;
                 }
             }
         }
-        line.push_str("\r\n");
-        self.write(line.as_bytes())?;
+        line.extend_from_slice(b"\r\n");
+        self.write(&line)?;
         until_tagged(&mut self.reader, &tag, what, each)
     }
 
