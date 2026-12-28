@@ -26,8 +26,8 @@ xcore = { workspace = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net"]
-# The declaration alone, with `delete_after_fetch`'s default.
+default = ["declaration", "transport/tls", "dep:net"]
+# The declaration alone.
 declaration = []
 
 # The module's timing program (doc/governance/rust-style.md section 5c): a

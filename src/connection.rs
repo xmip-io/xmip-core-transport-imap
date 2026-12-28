@@ -27,8 +27,8 @@ use transport::{Arrived, Refused, Verdict};
 
 use crate::client::Client;
 
-/// The messages a Location refused and left in the mailbox, by UID, each
-/// with the `UIDVALIDITY` it was refused under.
+/// The messages a Location refused, or was told to leave, in the mailbox, by UID, each
+/// with the `UIDVALIDITY` it was told under.
 pub type RefusedMail = Refused<u32, Option<u32>>;
 
 /// A logged-in session, kept by the pool and shared with the messages of
@@ -54,23 +54,25 @@ impl Connection {
         act(&mut self.client())
     }
 
-    /// The messages `uids` names in the selected mailbox that `refused`
-    /// does not hold, as arrivals from `origin` of each: fetched as the
+    /// At most `most` of the messages `uids` names in the selected mailbox
+    /// that `refused` does not hold, as arrivals from `origin` of each: fetched as the
     /// runtime first reads them, flagged deleted on `Accepted` where
-    /// `delete` says, left and remembered in `refused` on `Refused`, and
-    /// left on `Failed`. A message never changes under its UID while the
+    /// `delete` says and otherwise left and remembered in `refused`, as on
+    /// `Refused`, and left on `Failed`. A message never changes under its UID while the
     /// mailbox's `UIDVALIDITY` holds, so that is its stamp.
     #[must_use]
     pub fn arrivals(
         &self,
-        uids: Vec<u32>,
+        (uids, most): (Vec<u32>, usize),
         origin: impl Fn(u32) -> String,
         delete: bool,
         refused: &RefusedMail,
     ) -> Vec<Arrived> {
         let validity = self.client().uid_validity();
         let user = self.client().user.clone();
-        let uids = refused.sift(uids, |uid| uid, |_| Some(validity));
+        let mut uids = refused.sift(uids, |uid| uid, |_| Some(validity));
+        // After the sift: those left in place take no room from a new one.
+        uids.truncate(most);
         let (deleting, expunging) = (self.clone(), self.clone());
         let listed = uids.clone();
         let acknowledgements = together(
@@ -100,11 +102,13 @@ impl Connection {
             .map(|(uid, acknowledgement)| {
                 let connection = self.clone();
                 let body = fetched(move || connection.with(|client| client.fetch(uid)));
-                let told = refused.remembering(uid, validity, acknowledgement);
+                let told = refused.retained(uid, validity, acknowledgement, !delete);
                 let location = origin(uid);
                 let arrival = Arrived::new(location.clone(), body, told).detected();
                 if let Some(epoch) = validity.filter(|&value| value != 0) {
-                    arrival.with_record(&["imap", &location, &user, &epoch.to_string()])
+                    let named =
+                        arrival.with_record(&["imap", &location, &user, &epoch.to_string()]);
+                    if delete { named } else { named.left_in_place() }
                 } else {
                     arrival
                 }

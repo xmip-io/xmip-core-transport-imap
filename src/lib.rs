@@ -25,8 +25,8 @@
 //! IMAP has artifacts and no locking, so [`Transport::claims`] answers
 //! [`NoNativeClaim`], ADR-0024 clause 5: two collectors on one mailbox both
 //! see a message until one expunges it, and the Journey identifier's dedup is what
-//! keeps that honest. RFC 3501; IDLE, folders beyond the one selected, and
-//! TLS are the next layers.
+//! keeps that honest. RFC 3501; IDLE and folders beyond the one selected
+//! are the next layers.
 //!
 //! The origin URI carries what the server knew, the message's UID last:
 //! `imap://server/INBOX/3`.
@@ -53,11 +53,13 @@ pub use client::Client;
 #[cfg(feature = "default")]
 pub use connection::{Connection, RefusedMail};
 #[cfg(feature = "default")]
-use declaration::DELETE_AFTER_FETCH;
-#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 pub use session::{Served, Session};
+#[cfg(feature = "default")]
+use transport::configured::client_tls;
+#[cfg(feature = "default")]
+use transport::connected::ClientSettings;
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
@@ -87,8 +89,10 @@ pub struct ImapTransport {
     /// `password` identity — whose password the login presents, read at
     /// each login (ADR-0019, amendments 2026-10-29 and 2026-12-03).
     presenting: Option<transport::Presenting>,
-    delete_after_fetch: bool,
+    leaving: bool,
     timeout: Option<Duration>,
+    /// Xmip's TLS to the server, where the Location asks for it.
+    guard: Option<ClientSettings>,
     /// The sessions a send appends on and a receive collects on, logged in
     /// once per server and kept, shared with what a receive handed back; a
     /// collecting one keeps its mailbox selected.
@@ -110,8 +114,9 @@ impl ImapTransport {
             mailbox: mailbox.to_string(),
             login,
             presenting: None,
-            delete_after_fetch: DELETE_AFTER_FETCH,
+            leaving: false,
             timeout: None,
+            guard: None,
             sessions: Pool::new(),
             refused: RefusedMail::default(),
         }
@@ -120,7 +125,7 @@ impl ImapTransport {
     /// Leave accepted messages in the mailbox rather than deleting them.
     #[must_use]
     pub const fn leaving_mail(mut self) -> Self {
-        self.delete_after_fetch = false;
+        self.leaving = true;
         self
     }
 
@@ -140,10 +145,10 @@ impl ImapTransport {
         let login = transport::presenting::logged_in(
             &self.login,
             self.presenting.as_ref(),
-            &transport::Channel::clear(),
+            &transport::presenting::channel_to(server, self.guard.is_some()),
             "imap",
         )?;
-        Client::connect(server, &login, self.timeout)
+        Client::secured(server, &login, self.timeout, self.guard.as_ref())
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -209,15 +214,18 @@ impl Transport for ImapTransport {
                     client.search_undeleted()
                 })?;
                 let origin = |uid| format!("imap://{}/{}/{uid}", self.server, self.mailbox);
-                let delete = self.delete_after_fetch;
-                let uids = uids.into_iter().take(most).collect();
-                Ok(connection.arrivals(uids, origin, delete, &self.refused))
+                let delete = !self.leaving;
+                Ok(connection.arrivals((uids, most), origin, delete, &self.refused))
             },
         )
     }
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("an APPEND carries the message as one literal")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a message is fetched whole by its first read")
     }
 
     /// APPEND on the session kept for the server, logged in on the first
@@ -256,9 +264,10 @@ impl Configured for ImapTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let login = Login::new(settings.text("user"), "");
         let mut transport = Self::new(address, settings.text("mailbox"), login);
-        if settings.optional_boolean("delete_after_fetch") == Some(false) {
+        if settings.optional_boolean(transport::LEAVE_IN_PLACE.name) == Some(true) {
             transport = transport.leaving_mail();
         }
+        transport.guard = client_tls(settings);
         Ok(transport)
     }
 
@@ -338,7 +347,7 @@ mod tests {
         let given = [
             given("mailbox", "INBOX"),
             given("user", "orders"),
-            ("delete_after_fetch".to_string(), Given::Boolean(false)),
+            ("leave_in_place".to_string(), Given::Boolean(true)),
         ];
         let built =
             ImapTransport::open("mail.example:143", Applies::Receive, &given).expect("built");
@@ -348,7 +357,7 @@ mod tests {
             built.login.password.is_empty() && built.presenting.is_none(),
             "the password is the Location's secret, none named here"
         );
-        assert!(!built.delete_after_fetch);
+        assert!(built.leaving);
         let Err(refused) = ImapTransport::open("mail.example:143", Applies::Send, &given[..1])
         else {
             panic!("user is required");
@@ -509,6 +518,35 @@ mod tests {
             vec![b"two\r\n".to_vec()],
             "the refused message is the only copy, and is left in the mailbox"
         );
+    }
+
+    /// A Location told to leave its mail takes each once, however little it
+    /// takes at a time: what it left takes no room from what came after.
+    #[test]
+    fn mail_left_in_place_is_collected_once_and_never_hides_what_is_new() {
+        let far_end = node();
+        let (listener, address) = far_end.bind().expect("binding");
+        let near = std::thread::spawn(move || {
+            let near = ImapTransport::new(address, "INBOX", login())
+                .leaving_mail()
+                .timing_out_after(Duration::from_secs(2));
+            let mut collected = Vec::new();
+            for _ in 0..3 {
+                for arrived in near.receive_up_to(1)? {
+                    assert!(arrived.source_record().expect("a record").left);
+                    collected.push(arrived.taken()?.bytes);
+                }
+            }
+            Ok::<_, transport::TransportError>(collected)
+        });
+        let mailbox = vec![b"one\r\n".to_vec(), b"two\r\n".to_vec()];
+        let served = far_end
+            .accept_one(&listener, mailbox.clone())
+            .expect("accepting")
+            .serve()
+            .expect("serving");
+        assert_eq!(near.join().expect("thread").expect("collected"), mailbox);
+        assert_eq!(served.mailbox, mailbox, "left where it lies");
     }
 
     #[test]
@@ -781,5 +819,29 @@ mod tests {
             "{refused}"
         );
         assert_eq!(near.sessions.opened(), 1);
+    }
+
+    #[test]
+    fn a_session_is_opened_in_tls_where_the_location_asks() {
+        use xcore::settings::{Given, given};
+        let far_end = node();
+        let (listener, address) = far_end.bind().expect("binding");
+        let (guarded, trust) = transport::connected::behind_tls(&address, 0).expect("in TLS");
+        let settings = [
+            given("mailbox", "INBOX"),
+            given("user", "orders"),
+            ("tls".to_string(), Given::Boolean(true)),
+            given("timeout", "2s"),
+        ];
+        let mut near = ImapTransport::open(&guarded, Applies::Send, &settings).expect("built");
+        assert!(near.guard.is_some(), "tls is read");
+        near.guard = Some(trust);
+        let sender = std::thread::spawn(move || near.send("INBOX", b"sealed"));
+        let mut session = far_end
+            .accept_one(&listener, Vec::new())
+            .expect("accepting");
+        let sent = session.next_append().expect("read").expect("appended");
+        assert_eq!(sent.bytes, b"sealed");
+        sender.join().expect("thread").expect("sent");
     }
 }

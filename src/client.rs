@@ -4,12 +4,12 @@
 
 use std::fmt::{self, NumBuffer};
 use std::io::{BufReader, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
+use transport::connected::{self, ClientSettings, Reading, Writing};
 use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, login_line, socket};
+use transport::{Login, login_line};
 
 use crate::wire::{Argument, Response, read, until_tagged};
 
@@ -18,8 +18,8 @@ use crate::wire::{Argument, Response, read, until_tagged};
 #[derive(Debug)]
 pub struct Client {
     pub(crate) user: String,
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<Reading>,
+    writer: Writing,
     next_tag: u32,
     selected: Option<String>,
     /// The `UIDVALIDITY` the selected mailbox announced: while it holds, a
@@ -35,8 +35,22 @@ impl Client {
     /// Where the server could not be reached, did not greet, or refused the
     /// login.
     pub fn connect(server: &str, login: &Login, timeout: Option<Duration>) -> Result<Self> {
-        let stream = socket::connect_tcp(server, timeout)?;
-        let (reader, writer) = socket::split(stream)?;
+        Self::secured(server, login, timeout, None)
+    }
+
+    /// [`Client::connect`], in TLS from the first byte as `guard` says where
+    /// there is one (RFC 8314): the login is said once the server's
+    /// certificate is checked.
+    ///
+    /// # Errors
+    /// As [`Client::connect`], and where TLS could not be agreed.
+    pub fn secured(
+        server: &str,
+        login: &Login,
+        timeout: Option<Duration>,
+        guard: Option<&ClientSettings>,
+    ) -> Result<Self> {
+        let (reader, writer) = connected::connect(server, timeout, guard)?;
         let mut client = Self {
             user: login.user.clone(),
             reader,
@@ -241,7 +255,7 @@ impl Pooled for Client {
     /// While the server has not closed the connection — an autologout
     /// after a long idle closes it.
     fn usable(&mut self) -> bool {
-        alive(&self.writer)
+        alive(self.writer.socket())
     }
 }
 
